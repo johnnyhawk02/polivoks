@@ -309,40 +309,54 @@ void FilthProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
 juce::AudioProcessorEditor* FilthProcessor::createEditor() { return new FilthEditor(*this); }
 
 // ============================================================================
-//  editor: the web app's page
+//  editor: the panel, drawn natively (Panel.cpp) and worked by the page's own logic, ported (App.cpp)
 // ============================================================================
+namespace {
+std::string bin(const char* data, int size) { return std::string(data, (size_t)size); }
+juce::Typeface::Ptr face(const char* data, int size) { return juce::Typeface::createSystemTypefaceFor(data, (size_t)size); }
+}
 FilthEditor::FilthEditor(FilthProcessor& p) : AudioProcessorEditor(p), proc(p) {
-  zip = std::make_unique<juce::ZipFile>(new juce::MemoryInputStream(BinaryData::web_zip, (size_t)BinaryData::web_zipSize, false), true);
-  initJson = proc.initStoreJson();
-  using WBC = juce::WebBrowserComponent;
-  auto webData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("FILTH").getChildFile("WebView2");
-  auto opts = WBC::Options{}
-                  .withBackend(WBC::Options::Backend::webview2)
-                  .withWinWebView2Options(WBC::Options::WinWebView2{}.withUserDataFolder(webData).withStatusBarDisabled().withBackgroundColour(juce::Colour(0xff0b0b0b)))
-                  .withNativeIntegrationEnabled()
-                  .withKeepPageLoadedWhenBrowserIsHidden()
-                  .withEventListener("filthMsg", [this](juce::var v) { proc.pageMessage(v.toString()); })
-                  .withEventListener("filthStore", [this](juce::var v) { proc.pageStore(v.toString()); })
-                  .withEventListener("filthReady", [](juce::var) {})
-                  .withEventListener("filthPanel", [this](juce::var v) {
-                    const double a = v.toString().getDoubleValue();
-                    if (a > 1.0 && a < 5.0 && std::abs(a - aspect) > 1e-4) { aspect = a; const auto s = sizeFor(getWidth(), getHeight()); setSize(s.x, s.y); } })
-                  .withEventListener("filthResize", [this](juce::var v) { pageResize(v.toString()); })
-                  .withEventListener("filthShown", [this](juce::var) { if (!shownAt) shownAt = juce::Time::getMillisecondCounter(); })
-                  .withResourceProvider([this](const juce::String& url) { return resource(url); });
-  web = std::make_unique<WBC>(opts);
-  addChildComponent(*web);   // shown once the page's splash is drawn (timerCallback): no white flash before it
-  born = juce::Time::getMillisecondCounter();
-  web->goToURL(WBC::getResourceProviderRoot());
-  // not resizable by the host's window edges, only by the page's corner grip, and always the panel's shape
+  bool ok = false;
+  layout = filth::Layout::parse(Json::parse(bin(BinaryData::layout_json, BinaryData::layout_jsonSize), &ok));
+  aspect = layout.UW / (layout.UH + layout.LH);
+  tDisplay = face(BinaryData::ArchivoBlack_ttf, BinaryData::ArchivoBlack_ttfSize);
+  tMono = face(BinaryData::GeistMono600_ttf, BinaryData::GeistMono600_ttfSize);
+  filth::setNameWords(bin(BinaryData::names_js, BinaryData::names_jsSize));
+  open();
+  // not resizable by the host's window edges, only by the corner grip, and always the panel's shape
   setResizable(false, false);
   const auto s = sizeFor(proc.editorW, proc.editorH);   // (resized() records the size)
   setSize(s.x, s.y);
-  gen = proc.stateGen.load();
   proc.editor = this;
   startTimerHz(60);
 }
-FilthEditor::~FilthEditor() { stopTimer(); proc.editor = nullptr; }
+FilthEditor::~FilthEditor() { stopTimer(); proc.editor = nullptr; panel.reset(); app.reset(); }
+// the app as the page started it: this instance's settings and the shared library, every control
+// told to the engine (as the page's engineInit), MODULATE on the knob it showed last
+void FilthEditor::open() {
+  if (panel) removeChildComponent(panel.get());
+  panel.reset(); app.reset();
+  gen = proc.stateGen.load();
+  bool ok = false;
+  const Json init = Json::parse(proc.initStoreJson(), &ok);
+  const Json spec = Json::parse(bin(BinaryData::controls_json, BinaryData::controls_jsonSize), &ok);
+  const Json lay = Json::parse(bin(BinaryData::layout_json, BinaryData::layout_jsonSize), &ok);
+  const Json* store = init.get("store");
+  app = std::make_unique<filth::App>(*this, spec, *lay.get("lower")->get("knobList"), store ? *store : Json::object(), bin(BinaryData::factory_json, BinaryData::factory_jsonSize));
+  app->version = JucePlugin_VersionString;
+  app->engineInit();
+  proc.takeHostMoves();
+  panel = std::make_unique<filth::Panel>(*app, layout, tDisplay, tMono);
+  panel->version = JucePlugin_VersionString;
+  panel->onGripStart = [this](juce::Point<int> s) { dragW0 = s.x; dragH0 = s.y; };
+  panel->onGrip = [this](double fx, double fy) { const auto s = sizeFor(dragW0 * fx, dragH0 * fy); if (s.x != getWidth() || s.y != getHeight()) setSize(s.x, s.y); };
+  addAndMakeVisible(*panel);
+  panel->setBounds(getLocalBounds());
+}
+void FilthEditor::send(const Json& m) { proc.pageMessage(text(m.dump())); }
+void FilthEditor::storeSet(const std::string& k, const std::string* v) {
+  Json j = Json::object(); j.set("k", Json::str(k)); j.set("v", v ? Json::str(*v) : Json()); proc.pageStore(text(j.dump()));
+}
 // the size nearest (w, h) with the panel's proportions: the point on the panel's diagonal closest to
 // it, kept between 800 px wide and the screen the window is on
 juce::Point<int> FilthEditor::sizeFor(double w, double h) const {
@@ -353,92 +367,23 @@ juce::Point<int> FilthEditor::sizeFor(double w, double h) const {
   const double W = juce::jlimit(juce::jmin(800.0, maxW), maxW, aspect * t);
   return { juce::roundToInt(W), juce::roundToInt(W / aspect) };
 }
-// the corner grip: {"start":1} as it is pressed, then {"x":..,"y":..}, the size it is dragged to as a
-// fraction of the size it started at (fractions, so the page's and the window's pixels need not agree)
-void FilthEditor::pageResize(const juce::String& json) {
-  bool ok = false; const Json m = Json::parse(json.toStdString(), &ok);
-  if (!ok) return;
-  if (m.get("start") || !dragW0) { dragW0 = getWidth(); dragH0 = getHeight(); if (m.get("start")) return; }
-  const auto s = sizeFor(dragW0 * m.numOr("x", 1), dragH0 * m.numOr("y", 1));
-  if (s.x != getWidth() || s.y != getHeight()) setSize(s.x, s.y);
-}
-void FilthEditor::resized() { if (web) web->setBounds(getLocalBounds()); proc.editorW = getWidth(); proc.editorH = getHeight(); }
-
-static const char* mimeOf(const juce::String& path) {
-  const auto e = path.fromLastOccurrenceOf(".", false, false).toLowerCase();
-  if (e == "html") return "text/html; charset=utf-8";
-  if (e == "js" || e == "mjs") return "text/javascript; charset=utf-8";
-  if (e == "json") return "application/json; charset=utf-8";
-  if (e == "css") return "text/css; charset=utf-8";
-  if (e == "woff2") return "font/woff2";
-  if (e == "png") return "image/png";
-  if (e == "svg") return "image/svg+xml";
-  return "application/octet-stream";
-}
-std::optional<juce::WebBrowserComponent::Resource> FilthEditor::resource(const juce::String& url) {
-  auto path = url.upToFirstOccurrenceOf("?", false, false).upToFirstOccurrenceOf("#", false, false);
-  path = path == "/" || path.isEmpty() ? juce::String("index.html") : path.fromFirstOccurrenceOf("/", false, false);
-  auto* entry = zip->getEntry(path);
-  if (!entry) return std::nullopt;
-  std::unique_ptr<juce::InputStream> in(zip->createStreamForEntry(*entry));
-  if (!in) return std::nullopt;
-  juce::MemoryBlock mb; in->readIntoMemoryBlock(mb);
-  std::vector<std::byte> bytes((const std::byte*)mb.getData(), (const std::byte*)mb.getData() + mb.getSize());
-  if (path == "index.html") {
-    // this instance's storage, in place of bridge.js's placeholder ("</" escaped so it cannot end the <script>)
-    std::string html((const char*)mb.getData(), mb.getSize()), init;
-    for (size_t i = 0; i < initJson.size(); i++) { if (initJson[i] == '<' && i + 1 < initJson.size() && initJson[i + 1] == '/') init += "<\\"; else init += initJson[i]; }
-    const std::string mark = "/*FILTH_INIT*/null";
-    const auto at = html.find(mark);
-    if (at != std::string::npos) html.replace(at, mark.size(), init);
-    bytes.assign((const std::byte*)html.data(), (const std::byte*)html.data() + html.size());
-  }
-  return juce::WebBrowserComponent::Resource{std::move(bytes), mimeOf(path)};
-}
-void FilthEditor::send(const char* event, const std::string& json) { if (web) web->emitEventIfBrowserIsVisible(event, juce::var(text(json))); }
-
-void FilthEditor::paint(juce::Graphics& g) {
-  // the page's splash background (#splash in index.html), so the window is never white while the page loads
-  const auto b = getLocalBounds().toFloat();
-  g.setGradientFill(juce::ColourGradient(juce::Colour(0xff2a2a2a), b.getWidth() * 0.5f, b.getHeight() * 0.4f,
-                                         juce::Colour(0xff0b0b0b), b.getWidth() * 0.5f + b.getWidth() * 0.84f, b.getHeight() * 0.4f, true));
-  g.fillAll();
-}
+void FilthEditor::resized() { if (panel) panel->setBounds(getLocalBounds()); proc.editorW = getWidth(); proc.editorH = getHeight(); }
+void FilthEditor::paint(juce::Graphics& g) { g.fillAll(juce::Colour(0xff0b0b0b)); }
 
 void FilthEditor::timerCallback() {
-  if (!web->isVisible()) {
-    const auto now = juce::Time::getMillisecondCounter();
-    if ((shownAt && now - shownAt > 150) || now - born > 4000) web->setVisible(true);
-  }
-  if (juce::SystemStats::getEnvironmentVariable("FILTH_DEBUG", {}).isNotEmpty() && ++dbg % 120 == 0)
-    web->evaluateJavascript("JSON.stringify({ mode: window.filthTest && window.filthTest.mode(), canvas: !!document.querySelector('canvas'), errors: window.__errs || [], w: innerWidth, h: innerHeight })",
-                            [](juce::WebBrowserComponent::EvaluationResult r) { if (auto* v = r.getResult()) std::fprintf(stderr, "FILTH_DEBUG page %s\n", v->toString().toRawUTF8()); });
-  if (gen != proc.stateGen.load()) {   // a project or preset was loaded by the host: reopen the page on it
-    gen = proc.stateGen.load(); initJson = proc.initStoreJson(); proc.takeHostMoves();
-    web->goToURL(juce::WebBrowserComponent::getResourceProviderRoot());
-    return;
-  }
+  if (gen != proc.stateGen.load()) { open(); return; }   // a project or preset was loaded by the host: start again from it
   filth::LfoReport l;
-  if (proc.takeLfo(l)) {
-    Json m = Json::object(); m.set("t", Json::str("lfo")); m.set("v", Json::num(l.v)); m.set("a", Json::num(l.a));
-    Json vco = Json::array(); for (double x : l.vco) vco.a.push_back(Json::num(x)); m.set("vco", vco); m.set("clip", Json::num(l.clip));
-    send("filthEngine", m.dump());
-  }
+  if (proc.takeLfo(l)) panel->lfoReport(l.clip, l.vco);
   filth::SeqReport r;
   if (proc.takeSeq(r)) {
-    Json m = Json::object(); m.set("t", Json::str("seqpos")); m.set("pos", Json::num(r.pos));
-    Json ph = Json::object(); for (int i = 0; i < filth::ID_COUNT; i++) if (r.hasPh[i]) ph.set(filth::idName(i), Json::num(r.ph[i]));
-    m.set("ph", ph); m.set("ext", Json::boolean(r.ext));
-    if (r.hasV) { Json v = Json::object(); for (int i = 0; i < filth::ID_COUNT; i++) if (r.hasVal[i]) v.set(filth::idName(i), Json::num(r.val[i])); m.set("v", v); }
-    else m.set("v", Json());
-    send("filthEngine", m.dump());
+    filth::App::Pos p; p.has = true; p.pos = r.pos; p.ext = r.ext;
+    for (int i = 0; i < filth::ID_COUNT; i++) if (r.hasPh[i]) p.ph[filth::idName(i)] = r.ph[i];
+    if (r.hasV) for (int i = 0; i < filth::ID_COUNT; i++) if (r.hasVal[i]) p.v[filth::idName(i)] = r.val[i];
+    app->onSeqPos(p);
   }
-  auto mv = proc.takeHostMoves();
-  if (!mv.empty()) {
-    Json a = Json::array();
-    for (auto& x : mv) { Json p = Json::array(); p.a.push_back(Json::str(filth::idName(x.first))); p.a.push_back(Json::num(x.second)); a.a.push_back(p); }
-    send("filthHost", a.dump());
-  }
+  // knobs the DAW moved: the panel's control follows (as the page did, it sends the same value back,
+  // which the plugin ignores when it is equal)
+  for (auto& x : proc.takeHostMoves()) if (auto* c = app->ctl(filth::idName(x.first))) if (c->v != x.second) app->set(*c, x.second);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new FilthProcessor(); }

@@ -1,10 +1,10 @@
 // FILTH plugin: the web app's engine (ported to C++, bit-identical, see
-// engine/) and the web app's own page (hosted in the plugin window, see
-// web/), joined the way the browser joins them: the page's messages drive
-// the engine, the engine's reports drive the page's lights.
+// engine/) and the web app's panel, drawn natively (Panel.cpp) and worked by
+// the page's own logic, ported (App.cpp), joined the way the browser joins
+// them: the panel's messages drive the engine, the engine's reports drive the
+// panel's lights.
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
-#include <juce_gui_extra/juce_gui_extra.h>
 #include <BinaryData.h>
 #include <array>
 #include <atomic>
@@ -12,6 +12,8 @@
 #include <vector>
 #include "../engine/synth.h"
 #include "Params.h"
+#include "App.h"
+#include "Panel.h"
 
 class FilthEditor;
 
@@ -122,27 +124,28 @@ private:
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FilthProcessor)
 };
 
-class FilthEditor : public juce::AudioProcessorEditor, private juce::Timer {
+class FilthEditor : public juce::AudioProcessorEditor, private juce::Timer, public filth::AppHost {
 public:
   explicit FilthEditor(FilthProcessor&);
   ~FilthEditor() override;
   void resized() override;
-  void paint(juce::Graphics& g) override;   // the splash's background, until the page has drawn its splash
+  void paint(juce::Graphics& g) override;
 
 private:
   void timerCallback() override;
-  std::optional<juce::WebBrowserComponent::Resource> resource(const juce::String& url);
-  void send(const char* event, const std::string& json);
+  void open();
+  void send(const filth::Json& msg) override;
+  void storeSet(const std::string& k, const std::string* v) override;
   // the window always has the panel's own proportions and the panel fills it, no border (Johnny,
-  // v2.18.0); it is resized only by the grip in the page's bottom-right corner (bridge.js)
-  void pageResize(const juce::String& json);
+  // v2.18.0); it is resized only by the grip in the panel's bottom-right corner
   juce::Point<int> sizeFor(double w, double h) const;
-  double aspect = 1964.0 / 830.0;   // the 3D panel's width / height; the page reports its own (filthPanel)
+  double aspect = 1964.0 / 830.0;
   int dragW0 = 0, dragH0 = 0;
   FilthProcessor& proc;
-  std::unique_ptr<juce::ZipFile> zip;
-  std::string initJson; int gen = 0, dbg = 0;
-  juce::uint32 born = 0, shownAt = 0;   // the page is hidden until its splash is up (no white flash)
-  std::unique_ptr<juce::WebBrowserComponent> web;
+  filth::Layout layout;
+  juce::Typeface::Ptr tDisplay, tMono;
+  std::unique_ptr<filth::App> app;
+  std::unique_ptr<filth::Panel> panel;
+  int gen = 0;
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FilthEditor)
 };
