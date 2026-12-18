@@ -1,7 +1,6 @@
 # FILTH as a VST3 / AU / standalone plugin (JUCE).
 #   cmake -B build -DCMAKE_BUILD_TYPE=Release [-DFILTH_JUCE_DIR=/path/to/JUCE]
 #   cmake --build build --config Release
-# Needs node (it builds the web page bundle from the site's own files).
 cmake_minimum_required(VERSION 3.22)
 
 # the plugin's version is the web app's (VERSION in index.html)
@@ -48,32 +47,24 @@ juce_add_plugin(FILTH
   NEEDS_MIDI_OUTPUT FALSE
   IS_MIDI_EFFECT FALSE
   EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-  NEEDS_WEB_BROWSER TRUE
-  NEEDS_WEBVIEW2 TRUE
+  NEEDS_WEB_BROWSER FALSE
+  NEEDS_WEBVIEW2 FALSE
   NEEDS_CURL FALSE
   COPY_PLUGIN_AFTER_BUILD FALSE
   VST3_CATEGORIES Instrument Synth
   AU_MAIN_TYPE kAudioUnitType_MusicDevice
   DESCRIPTION "Formanta Polivoks circuit model")
 
-# the page: the site's index.html, view3d.js, factory.json and icons, with the
-# plugin bridge and offline three.js / fonts (web/build.js), zipped into the binary
-file(GLOB_RECURSE FILTH_WEB_INPUTS CONFIGURE_DEPENDS
-  ${CMAKE_CURRENT_LIST_DIR}/web/*.js ${CMAKE_CURRENT_LIST_DIR}/web/vendor/*
-  ${CMAKE_CURRENT_LIST_DIR}/../icons/*)
-find_program(NODE node REQUIRED)
-set(FILTH_WEB_DIR ${CMAKE_BINARY_DIR}/web)
-set(FILTH_WEB_ZIP ${CMAKE_BINARY_DIR}/web.zip)
-add_custom_command(OUTPUT ${FILTH_WEB_ZIP}
-  COMMAND ${NODE} ${CMAKE_CURRENT_LIST_DIR}/web/build.js ${FILTH_WEB_DIR}
-  COMMAND ${CMAKE_COMMAND} -E rm -f ${FILTH_WEB_ZIP}
-  COMMAND ${CMAKE_COMMAND} -E chdir ${FILTH_WEB_DIR} ${CMAKE_COMMAND} -E tar cf ${FILTH_WEB_ZIP} --format=zip .
-  DEPENDS ${FILTH_WEB_INPUTS} ${CMAKE_CURRENT_LIST_DIR}/../index.html ${CMAKE_CURRENT_LIST_DIR}/../view3d.js ${CMAKE_CURRENT_LIST_DIR}/../factory.json
-  COMMENT "FILTH: web page bundle"
-  VERBATIM)
-add_custom_target(FILTHWeb DEPENDS ${FILTH_WEB_ZIP})
-juce_add_binary_data(FILTHData SOURCES ${FILTH_WEB_ZIP} ${CMAKE_CURRENT_LIST_DIR}/src/DefaultState.json)
-add_dependencies(FILTHData FILTHWeb)
+# the panel's data, built in: its layout (src/layout.json, measured from the site by tools/layout.js),
+# its controls (src/controls.json), the site's factory presets and preset-name words, and the fonts
+juce_add_binary_data(FILTHData SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/src/DefaultState.json
+  ${CMAKE_CURRENT_LIST_DIR}/src/controls.json
+  ${CMAKE_CURRENT_LIST_DIR}/src/layout.json
+  ${CMAKE_CURRENT_LIST_DIR}/../factory.json
+  ${CMAKE_CURRENT_LIST_DIR}/../names.js
+  ${CMAKE_CURRENT_LIST_DIR}/src/fonts/ArchivoBlack.ttf
+  ${CMAKE_CURRENT_LIST_DIR}/src/fonts/GeistMono-600.ttf)
 
 # the engine must do exactly the arithmetic the browser does: no fused
 # multiply-add, no fast-math (Clang on Apple Silicon fuses by default)
@@ -88,15 +79,15 @@ endif()
 target_compile_options(FILTHEngine PUBLIC ${FILTH_FP})
 set_target_properties(FILTHEngine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-target_sources(FILTH PRIVATE src/Plugin.cpp)
+target_sources(FILTH PRIVATE src/Plugin.cpp src/App.cpp src/Names.cpp src/Tone.cpp src/Panel.cpp)
 target_compile_definitions(FILTH PUBLIC
-  JUCE_WEB_BROWSER=1
+  JUCE_WEB_BROWSER=0
   JUCE_USE_CURL=0
   JUCE_VST3_CAN_REPLACE_VST2=0
   JUCE_DISPLAY_SPLASH_SCREEN=0
-  $<$<PLATFORM_ID:Windows>:JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1>)
+)
 target_link_libraries(FILTH
-  PRIVATE FILTHData FILTHEngine juce::juce_audio_utils juce::juce_gui_extra
+  PRIVATE FILTHData FILTHEngine juce::juce_audio_utils
   PUBLIC juce::juce_recommended_config_flags)
 
 # offline render for the null test (plugin/test/null.js)
@@ -111,4 +102,9 @@ if(FILTH_TESTS)
   target_sources(filth-host PRIVATE test/host.cpp)
   target_compile_definitions(filth-host PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
   target_link_libraries(filth-host PRIVATE juce::juce_audio_processors juce::juce_audio_utils juce::juce_recommended_config_flags)
+  # the native panel drawn into a PNG (test/shot.cpp), to compare with the site's
+  juce_add_console_app(filth-shot PRODUCT_NAME "filth-shot")
+  target_sources(filth-shot PRIVATE test/shot.cpp src/App.cpp src/Names.cpp src/Tone.cpp src/Panel.cpp)
+  target_compile_definitions(filth-shot PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+  target_link_libraries(filth-shot PRIVATE FILTHData juce::juce_gui_basics juce::juce_recommended_config_flags)
 endif()
